@@ -1,49 +1,102 @@
 
 import os
-import glob
-from datetime import datetime
+import json
+from pathlib import Path
+
+import boto3
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col
 
-spark = SparkSession.builder \
-    .appName("CreditCardFraudPipeline") \
-    .master("local[*]") \
-    .getOrCreate()
+BASE = Path(__file__).resolve().parent
+INPUT = BASE / "incoming_data"
+OUTPUT = BASE / "processed"
+OUTPUT.mkdir(exist_ok=True)
 
-files = glob.glob("/content/incoming_data/*.csv")
+BUCKET = os.environ["B2_BUCKET_NAME"]
 
-if not files:
-    raise Exception("No CSV files found")
-
-latest_file = max(files, key=os.path.getmtime)
-print("Processing:", latest_file)
-
-df = spark.read.option("header", True).option("inferSchema", True).csv(latest_file)
-
-df = df.dropDuplicates(["transaction_id"])
-
-df = df.withColumn("amount", col("amount").cast("double")) \
-       .withColumn("transaction_hour", col("transaction_hour").cast("int"))
-
-df = df.withColumnRenamed("is_fraud", "fraud_label")
-
-accepted = df.filter(
-    (col("amount") >= 0) &
-    (col("transaction_hour").between(0, 23))
+s3 = boto3.client(
+    "s3",
+    endpoint_url=os.environ["B2_ENDPOINT"],
+    aws_access_key_id=os.environ["B2_KEY_ID"],
+    aws_secret_access_key=os.environ["B2_APPLICATION_KEY"]
 )
 
-rejected = df.subtract(accepted)
+MANIFEST_KEY = "metadata/processed_manifest.json"
 
-batch_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+try:
+    response = s3.get_object(Bucket=BUCKET, Key=MANIFEST_KEY)
+    manifest = json.loads(response["Body"].read())
+except s3.exceptions.NoSuchKey:
+    manifest = {"processed_files": []}
+except Exception as error:
+    if "NoSuchKey" in str(error):
+        manifest = {"processed_files": []}
+    else:
+        raise
 
-accepted_path = f"/content/processed/accepted_{batch_id}"
-rejected_path = f"/content/processed/rejected_{batch_id}"
+processed = set(manifest.get("processed_files", []))
 
-accepted.write.mode("overwrite").parquet(accepted_path)
-rejected.write.mode("overwrite").parquet(rejected_path)
+spark = (
+    SparkSession.builder
+    .appName("FraudShield")
+    .master("local[*]")
+    .getOrCreate()
+)
 
-print("Accepted:", accepted.count())
-print("Rejected:", rejected.count())
-print("Saved:", accepted_path, rejected_path)
+try:
+    files = sorted(INPUT.glob("*.csv"))
+    new_files = [f for f in files if f.name not in processed]
 
-spark.stop()
+    for file in new_files:
+        batch = file.stem
+        print("Processing:", file.name)
+
+        df = spark.read.option("header", True).option(
+            "inferSchema", True
+        ).csv(str(file))
+
+        df = df.dropDuplicates(["transaction_id"])
+
+        df = (
+            df.withColumn("amount", col("amount").cast("double"))
+            .withColumn("transaction_hour", col("transaction_hour").cast("int"))
+            .withColumnRenamed("is_fraud", "fraud_label")
+        )
+
+        accepted = df.filter(
+            (col("amount") >= 0) &
+            col("transaction_hour").between(0, 23)
+        )
+
+        rejected = df.subtract(accepted)
+
+        for dataset, category in [
+            (accepted, "accepted"),
+            (rejected, "rejected")
+        ]:
+            local_path = OUTPUT / f"{category}_{batch}"
+            dataset.write.mode("overwrite").parquet(str(local_path))
+
+            for part in local_path.rglob("*.parquet"):
+                key = f"processed/{category}/{batch}/{part.name}"
+                s3.upload_file(str(part), BUCKET, key)
+
+        processed.add(file.name)
+        manifest["processed_files"] = sorted(processed)
+
+        s3.put_object(
+            Bucket=BUCKET,
+            Key=MANIFEST_KEY,
+            Body=json.dumps(manifest, indent=2),
+            ContentType="application/json"
+        )
+
+        print("Accepted:", accepted.count())
+        print("Rejected:", rejected.count())
+        print("Completed:", file.name)
+
+    if not new_files:
+        print("No new batches to process.")
+
+finally:
+    spark.stop()

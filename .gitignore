@@ -1,0 +1,5 @@
+incoming_data/
+processed/
+__pycache__/
+*.pyc
+.env

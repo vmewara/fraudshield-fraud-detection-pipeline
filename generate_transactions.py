@@ -1,11 +1,11 @@
-
-import pandas as pd
+﻿import pandas as pd
 import random
 from datetime import datetime
 from pathlib import Path
 
-output_dir = Path("/content/incoming_data")
-output_dir.mkdir(parents=True, exist_ok=True)
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "incoming_data"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 rows = []
 
@@ -28,7 +28,9 @@ for i in range(1000):
 df = pd.DataFrame(rows)
 
 filename = f"daily_transactions_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-df.to_csv(output_dir / filename, index=False)
+output_path = OUTPUT_DIR / filename
+
+df.to_csv(output_path, index=False)
 
 print(f"Generated {len(df)} transactions")
-print(f"File: {filename}")
+print(f"Saved: {output_path}")
