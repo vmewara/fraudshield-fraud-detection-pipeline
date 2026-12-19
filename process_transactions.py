@@ -7,7 +7,7 @@ import pandas as pd
 
 from pathlib import Path
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col
+from pyspark.sql.functions import col, lit
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -69,17 +69,27 @@ if not MODEL_PATH.exists():
 
 model = joblib.load(MODEL_PATH)
 
-# Read exact feature names from the trained pipeline
 if not hasattr(model, "feature_names_in_"):
     raise ValueError(
         "Model does not expose feature_names_in_. "
-        "Check the saved model's expected feature columns."
+        "Check how the model was trained and saved."
     )
 
 model_features = list(model.feature_names_in_)
 
+if "is_fraud" in model_features or "fraud_label" in model_features:
+    raise ValueError(
+        "Target label found in model features. "
+        "Retrain the model without the target label."
+    )
+
+if "transaction_id" in model_features:
+    raise ValueError(
+        "transaction_id must not be used as a model feature."
+    )
+
 print("XGBoost model loaded")
-print("Model features:", model_features)
+print("Expected model features:", model_features)
 
 
 # --------------------------------------------------
@@ -121,9 +131,6 @@ new_files = [
 print("Total CSV files:", len(csv_files))
 print("New files:", len(new_files))
 
-if not new_files:
-    print("No new transactions to process.")
-
 
 # --------------------------------------------------
 # 7. PROCESS EACH NEW BATCH
@@ -135,7 +142,7 @@ for file_path in new_files:
 
     print("\nProcessing:", batch_name)
 
-    # Upload original CSV to B2
+    # Upload original CSV to Backblaze B2
     s3.upload_file(
         str(file_path),
         bucket_name,
@@ -152,10 +159,27 @@ for file_path in new_files:
 
     print("Total transactions:", raw_df.count())
 
+    required_columns = [
+        "transaction_id",
+        "amount",
+        "transaction_hour",
+        "is_fraud"
+    ]
+
+    missing_columns = [
+        name for name in required_columns
+        if name not in raw_df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {missing_columns}"
+        )
+
     # Remove duplicate transaction IDs
     raw_df = raw_df.dropDuplicates(["transaction_id"])
 
-    # Validate records
+    # Validate accepted transactions
     accepted_df = (
         raw_df
         .filter(
@@ -170,6 +194,7 @@ for file_path in new_files:
         .withColumnRenamed("is_fraud", "fraud_label")
     )
 
+    # Separate rejected transactions
     rejected_df = (
         raw_df
         .filter(
@@ -183,19 +208,21 @@ for file_path in new_files:
         .withColumnRenamed("is_fraud", "fraud_label")
     )
 
-    print("Accepted:", accepted_df.count())
-    print("Rejected:", rejected_df.count())
+    accepted_count = accepted_df.count()
+    rejected_count = rejected_df.count()
+
+    print("Accepted:", accepted_count)
+    print("Rejected:", rejected_count)
 
 
     # --------------------------------------------------
     # 8. XGBOOST FRAUD PREDICTION
     # --------------------------------------------------
 
-    pdf = accepted_df.toPandas()
+    if accepted_count > 0:
 
-    if not pdf.empty:
+        pdf = accepted_df.toPandas()
 
-        # Keep only the features used during model training
         missing_features = [
             feature for feature in model_features
             if feature not in pdf.columns
@@ -206,36 +233,46 @@ for file_path in new_files:
                 f"Missing model features: {missing_features}"
             )
 
+        # Exclude transaction ID and actual fraud label
         X = pdf[model_features].copy()
 
-        # Generate predictions
+        # Generate fraud predictions
         pdf["fraud_prediction"] = model.predict(X)
 
-        # Generate fraud probability
+        # Generate fraud probabilities
         probabilities = model.predict_proba(X)
 
         classes = list(model.classes_)
 
         if 1 not in classes:
             raise ValueError(
-                "The trained model has no fraud class (1)."
+                "The trained model does not contain fraud class 1."
             )
 
         fraud_index = classes.index(1)
 
         pdf["fraud_probability"] = probabilities[:, fraud_index]
 
-        # Convert back to Spark DataFrame
+        # Convert predictions back to Spark DataFrame
         predictions_df = spark.createDataFrame(pdf)
 
     else:
+
+        # Keep empty prediction columns null.
+        # Never use actual labels as model predictions.
         predictions_df = (
             accepted_df
-            .withColumn("fraud_prediction", col("fraud_label"))
-            .withColumn("fraud_probability", col("fraud_label").cast("double"))
+            .withColumn(
+                "fraud_prediction",
+                lit(None).cast("integer")
+            )
+            .withColumn(
+                "fraud_probability",
+                lit(None).cast("double")
+            )
         )
 
-    print("XGBoost predictions completed")
+    print("XGBoost prediction processing completed")
 
 
     # --------------------------------------------------
@@ -260,7 +297,7 @@ for file_path in new_files:
         str(rejected_path)
     )
 
-    print("Parquet files saved")
+    print("Parquet files saved successfully")
 
 
     # --------------------------------------------------
@@ -275,7 +312,9 @@ for file_path in new_files:
 
             relative_path = parquet_file.relative_to(PROCESSED_DIR)
 
-            object_key = f"processed/{relative_path.as_posix()}"
+            object_key = (
+                f"processed/{relative_path.as_posix()}"
+            )
 
             s3.upload_file(
                 str(parquet_file),
@@ -303,7 +342,7 @@ for file_path in new_files:
         ContentType="application/json"
     )
 
-    print("Manifest updated")
+    print("Manifest updated successfully")
 
 
 # --------------------------------------------------
