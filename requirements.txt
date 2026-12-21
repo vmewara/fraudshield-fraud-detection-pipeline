@@ -1,6 +1,6 @@
 pandas
 pyspark==3.5.3
 boto3
-scikit-learn
+scikit-learn==1.6.1
 xgboost
 joblib
